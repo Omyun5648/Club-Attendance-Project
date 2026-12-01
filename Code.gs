@@ -43,11 +43,13 @@ const REG_QUESTIONS = [
 ];
 
 let TIME_ZONE_ = null;
+let FORMULA_SEP_ = null;
 
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Attendance')
     .addItem('Reprocess responses', 'reprocessResponses')
     .addItem('Check form now', 'updateFormWindow')
+    .addItem('Apply approved registrations', 'applyApprovedRegistrations')
     .addItem('Open / close registration', 'toggleRegistration')
     .addSeparator()
     .addItem('Run setup', 'setup')
@@ -141,7 +143,8 @@ function updateFormWindow() {
   const lock = LockService.getScriptLock();
   if (lock.tryLock(30000)) {
     try {
-      if (processPendingRegistrations_(ss, props)) ctx = context_(ss);
+      const pending = processPendingRegistrations_(ss, props);
+      if (applyApprovals_(ss, props) || pending) ctx = context_(ss);
       const state = syncColumns_(ss, ctx, props);
       ensureRows_(ss, ctx.members.map(m => m.id));
       const ended = ctx.meetings.filter(m =>
@@ -297,8 +300,8 @@ function ensureRows_(ss, ids) {
       fitRows_(att, r);
       att.getRange(r, 1).setValue(id);
       const f = attendanceFormulas_(r);
-      att.getRange(r, 2, 1, 3).setFormulas([f.info]);
-      att.getRange(r, LAYOUT.FIRST_MEETING_COL + CONFIG.MAX_MEETINGS, 1, 3).setFormulas([f.summary]);
+      att.getRange(r, 2, 1, 3).setFormulas([f.info.map(x => localize_(ss, x))]);
+      att.getRange(r, LAYOUT.FIRST_MEETING_COL + CONFIG.MAX_MEETINGS, 1, 3).setFormulas([f.summary.map(x => localize_(ss, x))]);
       ai.map[k] = r;
     }
     if (!mi.map[k]) {
@@ -618,7 +621,7 @@ function setupRegistrationForm_(props, warnings) {
   verifiedEmail_(form, warnings);
   registrationItems_(form, props);
   publish_(form, warnings);
-  tryRun_(() => form.setCustomClosedFormMessage('Registration is currently closed.'));
+  if (!form.isAcceptingResponses()) tryRun_(() => form.setCustomClosedFormMessage('Registration is currently closed.'));
   return form;
 }
 
@@ -702,7 +705,7 @@ function processPendingRegistrations_(ss, props) {
 
 function processRegistration_(ss, response, items, props) {
   const reg = readRegistration_(response, items);
-  const result = applyRegistration_(ss, reg);
+  const result = applyRegistration_(ss, reg, false);
   if (result.reprocess) props.setProperty('REPROCESS', '1');
   const sh = ss.getSheetByName(SHEET.REGISTRATIONS);
   if (sh) {
@@ -710,6 +713,7 @@ function processRegistration_(ss, response, items, props) {
     fitRows_(sh, row);
     sh.getRange(row, 1, 1, 7).setValues([[reg.ts, reg.email, reg.id, result.status, result.details, reg.name, reg.className]]);
     sh.getRange(row, 1).setNumberFormat(DATETIME_FORMAT);
+    if (result.status === 'REVIEW') tryRun_(() => sh.getRange(row, 8).insertCheckboxes());
   }
   SpreadsheetApp.flush();
   return result;
@@ -735,14 +739,20 @@ function readRegistration_(response, items) {
   };
 }
 
-function applyRegistration_(ss, reg) {
+function applyRegistration_(ss, reg, approved) {
   const rejected = d => ({ status: 'REJECTED', details: d });
   const review = d => ({ status: 'REVIEW', details: d });
+  const fixFirst = ' Fix Members, then tick Approve.';
+  const askAdmin = ' Tick Approve only if you are sure this is the student.';
   if (!emailAllowed_(reg.email)) return rejected('Not a school account, or no email was collected.');
   if (!/^[A-Z0-9-]{1,20}$/.test(reg.id)) return rejected('Invalid student ID.');
-  if (!reg.first || !reg.last) return rejected('First or last name is missing.');
-  if (!CONFIG.GRADES.some(g => g[0] === reg.grade)) return rejected('Invalid grade.');
-  if (CONFIG.ASK_SECTION && !/^[\p{L}\p{N}]{1,3}$/u.test(reg.section)) return rejected('Invalid section.');
+  if (approved) {
+    if (!reg.name) return rejected('Name is missing.');
+  } else {
+    if (!reg.first || !reg.last) return rejected('First or last name is missing.');
+    if (!CONFIG.GRADES.some(g => g[0] === reg.grade)) return rejected('Invalid grade.');
+    if (CONFIG.ASK_SECTION && !/^[\p{L}\p{N}]{1,3}$/u.test(reg.section)) return rejected('Invalid section.');
+  }
 
   const sh = ss.getSheetByName(SHEET.MEMBERS);
   const last = sh.getLastRow();
@@ -753,12 +763,17 @@ function applyRegistration_(ss, reg) {
     if (key_(r[0]) === reg.id) byId.push(i);
     if (String(r[3]).trim().toLowerCase() === reg.email) byEmail.push(i);
   });
-  if (byId.length > 1) return review('This student ID is on more than one row in Members.');
-  if (byEmail.length > 1) return review('This email is on more than one row in Members.');
+  const who = i => 'student ' + data[i][0] + ' (' + data[i][1] + ')';
+  if (byId.length > 1) return review('This student ID is on more than one row in Members.' + fixFirst);
+  if (byEmail.length > 1) return review('This email is on more than one row in Members.' + fixFirst);
   const e = byEmail.length ? byEmail[0] : -1;
 
   if (!byId.length) {
-    if (e >= 0) return review('This email belongs to student ' + data[e][0] + ' (' + data[e][1] + ').');
+    if (e >= 0) return review('This email already belongs to ' + who(e) + '.' + fixFirst);
+    if (!approved) {
+      const twin = data.findIndex(r => key_(r[0]) && namesMatch_(reg, r[1]));
+      if (twin >= 0) return review('A member with this name already exists: ' + who(twin) + '. Tick Approve to add a new member anyway.');
+    }
     const row = Math.max(last, LAYOUT.FIRST_ROW - 1) + 1;
     fitRows_(sh, row);
     const idValue = /^\d{1,15}$/.test(reg.id) ? Number(reg.id) : reg.id;
@@ -770,34 +785,89 @@ function applyRegistration_(ss, reg) {
   }
 
   const i = byId[0], r = data[i], row = LAYOUT.FIRST_ROW + i;
-  if (e >= 0 && e !== i) return review('This email belongs to student ' + data[e][0] + ' (' + data[e][1] + ').');
+  if (e >= 0 && e !== i) return review('This email already belongs to ' + who(e) + '.' + fixFirst);
   const oldEmail = String(r[3]).trim().toLowerCase();
+  const sameEmail = oldEmail === reg.email;
+  const verified = word_(r[5]) === 'VERIFIED';
+  if (!approved) {
+    if (!sameEmail) {
+      return review((oldEmail ? 'Asks to replace ' + oldEmail + ' with this email for ' : 'Asks to link this email to ') +
+        who(i) + '.' + askAdmin);
+    }
+    if (!verified && !namesMatch_(reg, r[1])) {
+      return review('Email matches ' + who(i) + ' but the name does not.' + askAdmin);
+    }
+  }
+
   const done = [];
   let reprocess = false;
-  if (oldEmail !== reg.email) {
-    if (oldEmail && word_(r[5]) === 'VERIFIED') {
-      return review('This student ID is linked to a different verified email (' + oldEmail + ').');
-    }
-    if (!namesMatch_(reg, r[1])) return review('Name does not match Members (listed as: ' + r[1] + ').');
+  if (!sameEmail) {
     sh.getRange(row, 4).setValue(reg.email);
-    done.push(oldEmail ? 'email corrected (was: ' + oldEmail + ')' : 'email added');
+    done.push(oldEmail ? 'email replaced (was: ' + oldEmail + ')' : 'email linked');
     reprocess = true;
   }
-  if (word_(r[5]) !== 'VERIFIED') {
+  if (!verified) {
     sh.getRange(row, 6).setValue('Verified');
-    if (!reprocess) done.push('email verified');
+    if (sameEmail) done.push('email verified');
   }
   if (word_(r[4]) !== 'ACTIVE') {
     sh.getRange(row, 5).setValue('Active');
     done.push('reactivated');
   }
-  if (String(r[2]).trim() !== reg.className) {
+  if (reg.className && String(r[2]).trim() !== reg.className) {
     sh.getRange(row, 3).setValue(reg.className);
     sh.getRange(row, 7).setValue(graduationYear_(reg.grade));
     done.push('class ' + reg.className);
   }
   if (!done.length) return { status: 'REGISTERED', details: 'Already registered; nothing changed.' };
   return { status: 'UPDATED', details: done.join(', ') + '.', reprocess: reprocess };
+}
+
+function applyApprovals_(ss, props) {
+  const sh = ss.getSheetByName(SHEET.REGISTRATIONS);
+  if (!sh) return 0;
+  const last = sh.getLastRow();
+  if (last < LAYOUT.FIRST_ROW) return 0;
+  const rows = sh.getRange(LAYOUT.FIRST_ROW, 1, last - LAYOUT.FIRST_ROW + 1, 8).getValues();
+  const today = Utilities.formatDate(new Date(), tz_(), 'yyyy-MM-dd');
+  let applied = 0;
+  rows.forEach((r, i) => {
+    if (word_(r[3]) !== 'REVIEW' || r[7] !== true) return;
+    const row = LAYOUT.FIRST_ROW + i;
+    const className = String(r[6]).trim();
+    const result = applyRegistration_(ss, {
+      email: String(r[1]).trim().toLowerCase(), id: key_(r[2]), name: String(r[5]).trim(),
+      className: className, grade: className.split('/')[0]
+    }, true);
+    if (result.status === 'REVIEW' || result.status === 'REJECTED') {
+      sh.getRange(row, 5).setValue('Not applied: ' + result.details);
+      sh.getRange(row, 8).setValue(false);
+      return;
+    }
+    sh.getRange(row, 4, 1, 2).setValues([['APPROVED', result.details + ' Approved ' + today + '.']]);
+    tryRun_(() => sh.getRange(row, 8).removeCheckboxes());
+    if (result.reprocess) props.setProperty('REPROCESS', '1');
+    applied++;
+  });
+  return applied;
+}
+
+function applyApprovedRegistrations() {
+  const ss = spreadsheet_();
+  const props = PropertiesService.getScriptProperties();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60000);
+  let count;
+  try {
+    count = applyApprovals_(ss, props);
+    if (props.getProperty('REPROCESS')) {
+      reprocess_(ss, attendanceForm_(), context_(ss));
+      props.deleteProperty('REPROCESS');
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  notify_(count ? count + ' approved registration(s) applied.' : 'No ticked registrations to apply.');
 }
 
 function namesMatch_(reg, listed) {
@@ -842,9 +912,9 @@ function writeFormLinks_(ss, form, regForm) {
   const d = ss.getSheetByName(SHEET.DASHBOARD);
   const a = form.getPublishedUrl(), b = regForm.getPublishedUrl();
   d.getRange('B8:B10').setValues([[a], [form.getEditUrl()], [qrUrl_(a)]]);
-  d.getRange('B11').setFormula('=IMAGE(B10,4,190,190)');
+  d.getRange('B11').setFormula(localize_(ss, '=IMAGE(B10,4,190,190)'));
   d.getRange('B15:B17').setValues([[b], [regForm.getEditUrl()], [qrUrl_(b)]]);
-  d.getRange('B18').setFormula('=IMAGE(B17,4,190,190)');
+  d.getRange('B18').setFormula(localize_(ss, '=IMAGE(B17,4,190,190)'));
 }
 
 function prepareSheets_(ss) {
@@ -857,11 +927,12 @@ function prepareSheets_(ss) {
 
 function writeFormulas_(ss) {
   const first = LAYOUT.FIRST_MEETING_COL, n = CONFIG.MAX_MEETINGS;
+  const L = f => localize_(ss, f);
   const M = sheetRef_(SHEET.MEETINGS), A = sheetRef_(SHEET.ATTENDANCE);
 
   const date = 'INDEX(' + M + '!$A:$A,COLUMN()-' + (first - LAYOUT.FIRST_ROW) + ')';
   ss.getSheetByName(SHEET.ATTENDANCE).getRange(1, first, 1, n)
-    .setFormulas([Array(n).fill('=IF(' + date + '="","",' + date + ')')]);
+    .setFormulas([Array(n).fill(L('=IF(' + date + '="","",' + date + ')'))]);
 
   const grid = A + '!$' + col_(first) + '$2:$' + col_(first + n - 1);
   const meeting = c => 'INDEX(' + M + '!$' + c + ':$' + c + ',ROW())';
@@ -878,20 +949,33 @@ function writeFormulas_(ss) {
       '=IF(' + meeting('E') + '="","",' + meeting('E') + ')'
     ]);
   }
-  ss.getSheetByName(SHEET.REPORT).getRange(LAYOUT.FIRST_ROW, 1, n, 6).setFormulas(rows);
+  ss.getSheetByName(SHEET.REPORT).getRange(LAYOUT.FIRST_ROW, 1, n, 6).setFormulas(rows.map(r => r.map(L)));
+
+  const att = ss.getSheetByName(SHEET.ATTENDANCE);
+  const lastRow = rowIndex_(att).next - 1;
+  if (lastRow >= LAYOUT.FIRST_ROW) {
+    const info = [], summary = [];
+    for (let r = LAYOUT.FIRST_ROW; r <= lastRow; r++) {
+      const f = attendanceFormulas_(r);
+      info.push(f.info.map(L));
+      summary.push(f.summary.map(L));
+    }
+    att.getRange(LAYOUT.FIRST_ROW, 2, info.length, 3).setFormulas(info);
+    att.getRange(LAYOUT.FIRST_ROW, first + n, summary.length, 3).setFormulas(summary);
+  }
 
   const d = ss.getSheetByName(SHEET.DASHBOARD);
   const U = sheetRef_(SHEET.MEMBERS), T = M, R = sheetRef_(SHEET.RESPONSES), G = sheetRef_(SHEET.REGISTRATIONS);
   const p = col_(first + n), q = col_(first + n + 1);
   const present = 'SUM(' + A + '!' + p + '2:' + p + ')', absent = 'SUM(' + A + '!' + q + '2:' + q + ')';
   d.getRange('A1').setValue(CONFIG.CLUB_NAME + ' · Attendance');
-  d.getRange('B3').setFormula('=COUNTIF(' + U + '!E2:E,"Active")');
-  d.getRange('D3').setFormula('=COUNT(' + T + '!A2:A)');
-  d.getRange('F3').setFormula('=IFERROR(' + present + '/(' + present + '+' + absent + '),"")');
-  d.getRange('B4').setFormula('=' + present);
-  d.getRange('D4').setFormula('=COUNTIF(' + R + '!D2:D,"REJECTED")');
-  d.getRange('F4').setFormula('=COUNTIF(' + G + '!D2:D,"REVIEW")');
-  d.getRange('B5').setFormula('=COUNTIF(' + U + '!F2:F,"Unverified")');
+  d.getRange('B3').setFormula(L('=COUNTIF(' + U + '!E2:E,"Active")'));
+  d.getRange('D3').setFormula(L('=COUNT(' + T + '!A2:A)'));
+  d.getRange('F3').setFormula(L('=IFERROR(' + present + '/(' + present + '+' + absent + '),"")'));
+  d.getRange('B4').setFormula(L('=' + present));
+  d.getRange('D4').setFormula(L('=COUNTIF(' + R + '!D2:D,"REJECTED")'));
+  d.getRange('F4').setFormula(L('=COUNTIF(' + G + '!D2:D,"REVIEW")'));
+  d.getRange('B5').setFormula(L('=COUNTIF(' + U + '!F2:F,"Unverified")'));
 }
 
 function fitRows_(sh, lastRow) {
@@ -945,6 +1029,36 @@ function spreadsheet_() {
 function tz_() {
   if (!TIME_ZONE_) TIME_ZONE_ = spreadsheet_().getSpreadsheetTimeZone();
   return TIME_ZONE_;
+}
+
+function formulaSeparator_(ss) {
+  if (FORMULA_SEP_) return FORMULA_SEP_;
+  const props = PropertiesService.getScriptProperties();
+  const locale = ss.getSpreadsheetLocale();
+  const saved = JSON.parse(props.getProperty('FORMULA_SEP') || '{}');
+  if (saved.locale === locale && (saved.sep === ',' || saved.sep === ';')) return (FORMULA_SEP_ = saved.sep);
+  const probe = ss.getSheetByName(SHEET.MARKS).getRange(1, 2);
+  const works = f => {
+    try { probe.setFormula(f); SpreadsheetApp.flush(); return probe.getValue() === 5; } catch (e) { return false; }
+  };
+  let sep = ',';
+  try {
+    if (!works('=SUM(2,3)') && works('=SUM(2;3)')) sep = ';';
+  } finally {
+    probe.clearContent();
+  }
+  props.setProperty('FORMULA_SEP', JSON.stringify({ locale: locale, sep: sep }));
+  return (FORMULA_SEP_ = sep);
+}
+
+function localize_(ss, formula) {
+  if (formulaSeparator_(ss) === ',') return formula;
+  let out = '', quoted = false;
+  for (const ch of formula) {
+    if (ch === '"') quoted = !quoted;
+    out += ch === ',' && !quoted ? ';' : ch;
+  }
+  return out;
 }
 
 function tryRun_(fn) {

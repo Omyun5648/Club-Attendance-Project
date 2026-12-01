@@ -10,7 +10,7 @@ Paper attendance doesn't hold up at that size. Calling 84 names eats a real part
 
 So we use one QR code. Students scan it, tap *Present*, and submit; their school Google account proves who they are. The spreadsheet does the rest: it marks who came, marks who didn't once the meeting is over, and keeps a running rate for every member.
 
-One lesson along the way: I started with a list of 84 names and no email addresses. I guessed them from the school's username pattern, but a wrong guess means a student who showed up gets marked absent. That's why there's a registration form. Each student fills it in once, and their real address replaces the guess.
+One lesson along the way: I started with a list of 84 names and no email addresses. I guessed them from the school's username pattern, but a wrong guess means a student who showed up gets marked absent. That's why there's a registration form. Each student fills it in once: a correct guess is confirmed on the spot, and a wrong one waits for me to approve the real address with one tick.
 
 This repository is the system our club uses, with our members' data taken out, so other clubs can set it up too.
 
@@ -27,7 +27,7 @@ This repository is the system our club uses, with our members' data taken out, s
 - **Verified emails.** Google takes each address from the student's signed-in account, and responses from outside your school domain are rejected.
 - **Automatic PRESENT / ABSENT** that you can override by hand. Manual edits are kept.
 - **Optional meeting code.** Write a code for a meeting and the form asks for it. A photo of the QR code alone is then not enough to check in from home.
-- **Registration form** that adds new members, fixes wrong email addresses and reactivates returning members. Suspicious cases are held for review.
+- **Registration form** that adds new members and confirms email addresses. Anything that would link a new email to an existing member waits for an admin's approval.
 - **Report and dashboard** with attendance per meeting, per student and overall.
 - **No lost responses.** When a meeting ends, every form response is processed again, including any that a busy moment kept from being recorded.
 
@@ -50,7 +50,7 @@ This repository is the system our club uses, with our members' data taken out, s
    - Under **Responder view**, choose your organization instead of *Anyone with the link*.
    - Click **Done**, then **Save**.
    - Under **Settings → Responses**, *Collect email addresses* should be **Verified** and *Limit to 1 response* should be **off**.
-8. Reload the spreadsheet. An **Attendance** menu appears.
+8. Reload the spreadsheet. An **Attendance** menu appears. If a yellow bar says *Some formulas are trying to send and receive data from external parties*, click **Allow access**; the QR images come from an outside service and stay blank until you do.
 9. Test with a student account. In a private browser window, open the attendance form and check that it asks for a school sign-in.
 
 Running `setup` again is safe. It reuses the same forms, QR codes and data, and refreshes the formulas. Run it again after pasting a new version of the script.
@@ -81,7 +81,7 @@ Running `setup` again is safe. It reuses the same forms, QR codes and data, and 
 | **Attendance** | Yes (meeting cells) | One row per member, one column per meeting, plus Present / Absent / Rate. |
 | **Report** | No | Present, absent and rate for each meeting. |
 | **Responses** | No | Every attendance form response with its result. Rewritten after each meeting. |
-| **Registrations** | No | Every registration form response with its result. |
+| **Registrations** | *Approve* column only | Every registration form response with its result, and an *Approve* checkbox on rows that need your decision. |
 | **Marks** | No, hidden | The script's own record of what it wrote. This is how it tells your manual edits apart. |
 
 Don't rename the sheets or insert columns into them. Renaming the spreadsheet file itself is fine.
@@ -134,7 +134,7 @@ Any meeting cell in **Attendance** can be set to `PRESENT` or `ABSENT` by hand, 
 A response from an address that isn't in Members appears in **Responses** as `Email not found in Members`. That row shows the student's real address. Either:
 
 - correct the email in **Members**, then run **Attendance → Reprocess responses**; or
-- ask the student to fill in the registration form.
+- ask the student to fill in the registration form, then approve their row in **Registrations**.
 
 Either way, their earlier responses count from then on.
 
@@ -145,17 +145,32 @@ Students enter first name, last name, student ID, grade and (optionally) section
 | Result | What happened |
 |---|---|
 | `ADDED` | New student ID: added to Members as `Active` and `Verified`, with an Attendance row. |
-| `UPDATED` | Existing student: email verified or corrected, `Left` changed back to `Active`, or class updated. |
+| `UPDATED` | Existing student whose email in Members is already this account: email verified, `Left` changed back to `Active`, or class updated. |
 | `REGISTERED` | Already registered; nothing changed. |
-| `REVIEW` | **Not applied.** The email belongs to another student, the ID is linked to a different verified email, or the name doesn't match the listed name. Decide in Members by hand. |
+| `REVIEW` | **Not applied.** Waiting for your decision; the row has an *Approve* checkbox. |
+| `APPROVED` | You ticked *Approve* and the change was applied. |
 | `REJECTED` | Not a school account, or invalid ID, name, grade or section. |
 
-Rules for existing students:
+### Why some registrations need approval
 
-- An `Unverified` email is replaced by the form's address only if the names match. The last name must match and the first name must appear in the listed name. Accents and middle names are ignored.
-- Names already in Members are never changed.
+Student IDs and names aren't secret. If the form linked an email to an existing member just because the ID and name matched, a student could claim a classmate's record and have attendance land on the wrong person. So the form never does that on its own. These cases become `REVIEW`:
 
-If members were typed in by hand with guessed addresses, ask everyone to fill in the registration form once. This confirms or corrects every address.
+- an existing student ID with a **different or empty** email in Members (for example a wrongly guessed address);
+- an existing student whose email matches but whose **name** doesn't;
+- a **new** student ID whose name matches someone already in Members;
+- an email or ID that is already used by another member.
+
+What the form does apply by itself is safe: a brand-new member registering with their own account, and a member confirming the email that Members already has for them.
+
+### Approving
+
+1. Check the row in **Registrations**. *Details* says what the change would do.
+2. If it's really that student, tick **Approve**.
+3. The change is applied within five minutes, or right away with **Attendance → Apply approved registrations**. Earlier attendance from that email then counts too.
+
+Before applying, the script checks again that the email isn't used by another member. If it is, the row says *Not applied* and the box is unticked; fix Members and tick it again.
+
+If members were typed in by hand with guessed addresses, ask everyone to fill in the registration form once. Correct guesses are confirmed automatically; wrong ones show up as `REVIEW` for you to approve. Names already in Members are never changed.
 
 Open or close registration at any time with **Attendance → Open / close registration**.
 
@@ -165,6 +180,7 @@ Open or close registration at any time with **Attendance → Open / close regist
 |---|---|
 | Reprocess responses | Re-evaluates every attendance response against the current Members list. Manual edits are kept. |
 | Check form now | Runs the five-minute check immediately. |
+| Apply approved registrations | Applies ticked *Approve* boxes in Registrations right away instead of within five minutes. |
 | Open / close registration | Toggles the registration form. |
 | Run setup | Same as running `setup` from the editor. |
 
@@ -192,6 +208,8 @@ Open or close registration at any time with **Attendance → Open / close regist
 | No **Extensions** menu | The file is still the `.xlsx`. Use **File → Save as Google Sheets** and open the copy. |
 | Students see *You need permission* | They are signed in with the wrong account, or setup step 7 wasn't done for that form. |
 | The form never opens | Check the Dashboard **Status** line. Check that **Triggers** (clock icon in Apps Script) lists `updateFormWindow`. Check the spreadsheet time zone. |
+| QR code shows `#REF!` | Google blocks outside images until you allow them. Click **Allow access** on the yellow bar at the top of the sheet. |
+| Cells show `#ERROR!` | The spreadsheet's locale was changed after setup (some locales separate formula arguments with `;` instead of `,`). Run `setup` again; it rewrites every formula for the current locale. |
 | Status shows `ERROR · Meetings row N…` | Fix the date or time in that row. Other meetings keep working. |
 | Everyone is `ABSENT` for a meeting | Usually the meeting was entered after it ended, or the Members emails are wrong. Fix them and run **Reprocess responses**, or edit the cells. |
 | Started over in a new copy | The old copy's triggers keep running. Delete them in the old Apps Script project (Triggers page), and delete the old forms. |
